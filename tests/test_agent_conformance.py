@@ -14,7 +14,7 @@ import pytest
 
 from helpers import SERVICE_DOCUMENT, QueueTransport, response
 from offering_protocol.agent import AgentError, ServiceClient, ServiceRequestError
-from offering_protocol.agent.cache import utc_now
+from offering_protocol.agent.cache import CacheResource, utc_now
 from offering_protocol.agent.capabilities import (
     CapabilityKind,
     CapabilityScope,
@@ -666,7 +666,7 @@ async def test_supporting_redirects_allow_explicit_default_port() -> None:
     assert (
         await client._supporting_json(
             "https://schemas.example/start.json",
-            "schema",
+            CacheResource.OPENAPI_DOCUMENT,
             "application/json",
             {"application/json"},
             100,

@@ -13,7 +13,19 @@ from typing import TYPE_CHECKING, cast
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from uuid import uuid4
 
-from offering_protocol.agent.cache import Cache, CacheFallbacks, CacheRecord, MemoryCache, utc_now
+from offering_protocol.agent.cache import (
+    AsyncCache,
+    Cache,
+    CacheFallbacks,
+    CacheRecord,
+    CacheRequest,
+    CacheResource,
+    CacheScope,
+    _cache_digest,
+    _cache_scope,
+    _CacheAccess,
+    utc_now,
+)
 from offering_protocol.core import (
     VERSION,
     Collection,
@@ -127,6 +139,7 @@ class ServiceClient:
         *,
         accept_language: str | None = None,
         allow_local_network: bool = False,
+        async_cache: AsyncCache | None = None,
         cache: Cache | None = None,
         cache_fallbacks: CacheFallbacks | None = None,
         cache_partition: str | None = None,
@@ -135,15 +148,20 @@ class ServiceClient:
     ) -> None:
         self.service_origin = derive_service_origin(service_url)
         self._accept_language = accept_language
-        self._cache = cache or MemoryCache()
+        self._allow_local_network = allow_local_network
+        self._cache = _CacheAccess(cache, async_cache)
         self._cache_fallbacks = cache_fallbacks or CacheFallbacks()
-        self._continuation_fallbacks: dict[str, timedelta] = {}
-        self._cache_partition = (
-            cache_partition
-            if cache_partition is not None
-            else str(uuid4())
-            if transport is not None
-            else "anonymous"
+        self._continuation_fallbacks: dict[tuple[CacheResource, str], timedelta] = {}
+        if cache_partition is not None:
+            self._catalog_scope = _cache_scope("catalog", cache_partition)
+        elif transport is not None:
+            self._catalog_scope = _cache_scope("catalog-client", uuid4().hex)
+        else:
+            self._catalog_scope = CacheScope()
+        self._supporting_scope = (
+            CacheScope()
+            if supporting_transport is None
+            else _cache_scope("supporting-client", uuid4().hex)
         )
         self._owns_transport = transport is None
         self._transport = transport or HttpxTransport(allow_local_network=allow_local_network)
@@ -178,6 +196,7 @@ class ServiceClient:
             self._cache_fallbacks.service_document,
             parse_agent_service_document,
             _MAXIMUM_DOCUMENT_DEPTH,
+            resource=CacheResource.SERVICE_DOCUMENT,
         )
         return Inspection(
             document=parse_agent_service_document(response.body),
@@ -262,7 +281,10 @@ class ServiceClient:
 
     async def continue_collections(self, next_reference: str) -> Page[Collection]:
         target = resolve_continuation(next_reference, self.service_origin)
-        fallback = self._continuation_fallbacks.get(target, self._cache_fallbacks.search)
+        resource = CacheResource.COLLECTION_CONTINUATION
+        fallback = self._continuation_fallbacks.get(
+            (resource, target), self._cache_fallbacks.search
+        )
         response = await self._request_cached(
             "GET",
             target,
@@ -270,14 +292,17 @@ class ServiceClient:
             _MAXIMUM_RESOURCE_BYTES,
             fallback,
             parse_collection_page,
-            cache_context=f"continuation:{fallback.total_seconds()}",
+            resource=resource,
         )
-        self._remember_continuation(response.body, fallback)
+        self._remember_continuation(response.body, resource, fallback)
         return parse_collection_page(response.body)
 
     async def continue_offerings(self, next_reference: str) -> OfferingPage[Offering]:
         target = resolve_continuation(next_reference, self.service_origin)
-        fallback = self._continuation_fallbacks.get(target, self._cache_fallbacks.search)
+        resource = CacheResource.OFFERING_CONTINUATION
+        fallback = self._continuation_fallbacks.get(
+            (resource, target), self._cache_fallbacks.search
+        )
         response = await self._request_cached(
             "GET",
             target,
@@ -285,9 +310,9 @@ class ServiceClient:
             _MAXIMUM_RESOURCE_BYTES,
             fallback,
             parse_offering_page,
-            cache_context=f"continuation:{fallback.total_seconds()}",
+            resource=resource,
         )
-        self._remember_continuation(response.body, fallback)
+        self._remember_continuation(response.body, resource, fallback)
         return parse_offering_page(response.body)
 
     async def list_all_collections(
@@ -371,11 +396,23 @@ class ServiceClient:
             else self._cache_fallbacks.offering
         )
         parser = _operation_parser(operation)
+        resource = {
+            Operation.GET_COLLECTION: CacheResource.COLLECTION,
+            Operation.GET_OFFERING: CacheResource.OFFERING,
+            Operation.LIST_COLLECTIONS: CacheResource.COLLECTION_LIST,
+            Operation.LIST_COLLECTION_OFFERINGS: CacheResource.OFFERING_LIST,
+            Operation.LIST_OFFERINGS: CacheResource.OFFERING_LIST,
+        }[operation]
         response = await self._request_cached(
-            "GET", target, b"", _MAXIMUM_RESOURCE_BYTES, fallback, parser
+            "GET", target, b"", _MAXIMUM_RESOURCE_BYTES, fallback, parser, resource=resource
         )
         if operation not in {Operation.GET_COLLECTION, Operation.GET_OFFERING}:
-            self._remember_continuation(response.body, fallback)
+            continuation = (
+                CacheResource.COLLECTION_CONTINUATION
+                if operation is Operation.LIST_COLLECTIONS
+                else CacheResource.OFFERING_CONTINUATION
+            )
+            self._remember_continuation(response.body, continuation, fallback)
         return response.body
 
     async def _post_search(
@@ -401,15 +438,27 @@ class ServiceClient:
             _MAXIMUM_RESOURCE_BYTES,
             fallback,
             _operation_parser(operation),
+            resource=(
+                CacheResource.COLLECTION_SEARCH
+                if operation is Operation.SEARCH_COLLECTIONS
+                else CacheResource.OFFERING_SEARCH
+            ),
         )
-        self._remember_continuation(response.body, fallback)
+        continuation = (
+            CacheResource.COLLECTION_CONTINUATION
+            if operation is Operation.SEARCH_COLLECTIONS
+            else CacheResource.OFFERING_CONTINUATION
+        )
+        self._remember_continuation(response.body, continuation, fallback)
         return response.body
 
-    def _remember_continuation(self, body: bytes, fallback: timedelta) -> None:
+    def _remember_continuation(
+        self, body: bytes, resource: CacheResource, fallback: timedelta
+    ) -> None:
         reference = json.loads(body).get("next")
         if reference:
             target = resolve_continuation(reference, self.service_origin)
-            self._continuation_fallbacks[target] = fallback
+            self._continuation_fallbacks[(resource, target)] = fallback
 
     async def _require_operation(self, operation: Operation) -> Inspection:
         inspection = await self.inspect()
@@ -427,10 +476,19 @@ class ServiceClient:
         parser: object,
         maximum_depth: int = _MAXIMUM_DEPTH,
         *,
-        cache_context: str = "",
+        resource: CacheResource,
     ) -> _FetchedResponse:
-        key = self._cache_key(method, target, body) + cache_context
-        cached = self._cache.get(key)
+        request = self._cache_request(
+            self._catalog_scope,
+            resource,
+            method,
+            target,
+            self._accept_language or "",
+            body,
+            fallback,
+        )
+        shared = request.scope.partition is None
+        cached = await self._cache.get(request)
         now = utc_now()
         if cached is not None and now < cached.expires:
             return _FetchedResponse(cached.body, cached.final_url, Freshness.FRESH)
@@ -447,29 +505,18 @@ class ServiceClient:
             method, request_target, body, headers, maximum_bytes
         )
         if response.status == 304:
-            if cached is None:
-                raise AgentError("ODP response returned 304 without a cached representation")
-            if _no_store(response.headers):
-                self._cache.delete(key)
-                return _FetchedResponse(cached.body, cached.final_url, Freshness.REVALIDATED)
-            lifetime = cached.expires - cached.stored
-            expires = (
-                _expiration(response.headers, fallback, now)
-                if _has_freshness(response.headers)
-                else now + max(lifetime, timedelta())
+            return await self._revalidate(
+                request, cached, response.headers, final_url, fallback, now
             )
-            record = replace(cached, expires=expires, final_url=final_url, stored=now)
-            self._cache.set(key, record)
-            return _FetchedResponse(record.body, record.final_url, Freshness.REVALIDATED)
         response = _consume(response, maximum_bytes, maximum_depth)
         _invoke_parser(parser, response.body)
-        if _cacheable(method, response.headers, fallback):
-            self._cache.set(
-                key,
+        if _cacheable(method, response.headers, fallback, shared=shared):
+            await self._cache.set(
+                request,
                 CacheRecord(
                     body=response.body,
                     etag=response.headers.get("etag"),
-                    expires=_expiration(response.headers, fallback, now),
+                    expires=_expiration(response.headers, fallback, now, shared=shared),
                     final_url=final_url,
                     last_modified=response.headers.get("last-modified"),
                     status=response.status,
@@ -477,8 +524,45 @@ class ServiceClient:
                 ),
             )
         else:
-            self._cache.delete(key)
+            await self._cache.delete(request)
         return _FetchedResponse(response.body, final_url, Freshness.FETCHED)
+
+    async def _revalidate(
+        self,
+        request: CacheRequest,
+        cached: CacheRecord | None,
+        headers: dict[str, str],
+        final_url: str,
+        fallback: timedelta,
+        now: datetime,
+    ) -> _FetchedResponse:
+        if cached is None:
+            raise AgentError("ODP response returned 304 without a cached representation")
+        etag = headers.get("etag")
+        if etag is not None and etag != cached.etag:
+            await self._cache.delete(request)
+            raise AgentError("ODP 304 confirmed an ETag the cache does not hold")
+        shared = request.scope.partition is None
+        if not _supported_vary(headers) or _storage_forbidden(headers, shared=shared):
+            await self._cache.delete(request)
+            return _FetchedResponse(cached.body, final_url, Freshness.REVALIDATED)
+        lifetime = cached.expires - cached.stored
+        expires = (
+            _expiration(headers, fallback, now, shared=shared)
+            if _has_freshness(headers, shared=shared)
+            else now + max(lifetime, timedelta())
+        )
+        await self._cache.set(
+            request,
+            replace(
+                cached,
+                expires=expires,
+                final_url=final_url,
+                last_modified=headers.get("last-modified", cached.last_modified),
+                stored=now,
+            ),
+        )
+        return _FetchedResponse(cached.body, final_url, Freshness.REVALIDATED)
 
     async def _request_raw(
         self, method: str, target: str, body: bytes, conditional: dict[str, str], maximum_bytes: int
@@ -511,16 +595,18 @@ class ServiceClient:
             target = next_target
         raise AgentError("ODP response exceeded its redirect limit")  # pragma: no cover
 
-    async def _linked_odp(self, target: str, fallback: timedelta, parser: object) -> bytes:
+    async def _linked_odp(
+        self, target: str, fallback: timedelta, parser: object, resource: CacheResource
+    ) -> bytes:
         response = await self._request_cached(
-            "GET", target, b"", _MAXIMUM_RESOURCE_BYTES, fallback, parser
+            "GET", target, b"", _MAXIMUM_RESOURCE_BYTES, fallback, parser, resource=resource
         )
         return response.body
 
     async def _supporting_json(
         self,
         target: str,
-        resource_class: str,
+        resource_class: CacheResource,
         accept: str,
         media_types: set[str],
         maximum_bytes: int,
@@ -534,7 +620,7 @@ class ServiceClient:
     async def _supporting_document(
         self,
         target: str,
-        resource_class: str,
+        resource_class: CacheResource,
         accept: str,
         media_types: set[str],
         maximum_bytes: int,
@@ -542,14 +628,18 @@ class ServiceClient:
     ) -> _FetchedResponse:
         fallback = (
             self._cache_fallbacks.attribute_schema
-            if resource_class == "attribute-schema"
+            if resource_class
+            in {CacheResource.ATTRIBUTE_SCHEMA, CacheResource.ACTION_REQUEST_SCHEMA}
             else timedelta()
         )
         current = target
         if not _is_https_url(current):
             raise AgentError("ODP supporting document URL must use HTTPS")
-        key = f"anonymous:{resource_class}\nGET\n{target}\n{accept}"
-        cached = self._cache.get(key)
+        request = self._cache_request(
+            self._supporting_scope, resource_class, "GET", target, accept, b"", fallback
+        )
+        shared = request.scope.partition is None
+        cached = await self._cache.get(request)
         now = utc_now()
         if cached is not None and now < cached.expires:
             return _FetchedResponse(cached.body, cached.final_url, Freshness.FRESH)
@@ -593,24 +683,9 @@ class ServiceClient:
                 current = target_url
                 continue
             if response.status == 304:
-                if cached is None:
-                    raise AgentError(
-                        "ODP supporting document returned 304 without a cached representation"
-                    )
-                if _no_store(response.headers):
-                    self._cache.delete(key)
-                else:
-                    lifetime = cached.expires - cached.stored
-                    expires = (
-                        _expiration(response.headers, fallback, now)
-                        if _has_freshness(response.headers)
-                        else now + max(lifetime, timedelta())
-                    )
-                    self._cache.set(
-                        key,
-                        replace(cached, expires=expires, final_url=current, stored=now),
-                    )
-                return _FetchedResponse(cached.body, current, Freshness.REVALIDATED)
+                return await self._revalidate(
+                    request, cached, response.headers, current, fallback, now
+                )
             if not 200 <= response.status < 300:
                 raise ServiceRequestError(
                     response.status,
@@ -627,13 +702,13 @@ class ServiceClient:
             if maximum_depth is not None:
                 _require_depth(response.body, maximum_depth, "ODP supporting document")
             _decode_json_object(response.body)
-            if _cacheable("GET", response.headers, fallback):
-                self._cache.set(
-                    key,
+            if _cacheable("GET", response.headers, fallback, shared=shared):
+                await self._cache.set(
+                    request,
                     CacheRecord(
                         body=response.body,
                         etag=response.headers.get("etag"),
-                        expires=_expiration(response.headers, fallback, now),
+                        expires=_expiration(response.headers, fallback, now, shared=shared),
                         final_url=current,
                         last_modified=response.headers.get("last-modified"),
                         status=response.status,
@@ -641,14 +716,35 @@ class ServiceClient:
                     ),
                 )
             else:
-                self._cache.delete(key)
+                await self._cache.delete(request)
             return _FetchedResponse(response.body, current, Freshness.FETCHED)
         raise AgentError("ODP supporting document exceeded its redirect limit")  # pragma: no cover
 
-    def _cache_key(self, method: str, target: str, body: bytes) -> str:
-        digest = hashlib.sha256(body).hexdigest()
-        return "\n".join(
-            (self._cache_partition, method, target, self._accept_language or "", digest)
+    def _cache_request(
+        self,
+        scope: CacheScope,
+        resource: CacheResource,
+        method: str,
+        target: str,
+        variant: str,
+        body: bytes,
+        fallback: timedelta,
+    ) -> CacheRequest:
+        return CacheRequest(
+            _cache_digest(
+                (
+                    scope.partition,
+                    resource,
+                    self._allow_local_network,
+                    method,
+                    target,
+                    variant,
+                    hashlib.sha256(body).hexdigest(),
+                    str(fallback),
+                )
+            ),
+            resource,
+            scope,
         )
 
 
@@ -771,37 +867,58 @@ def _cache_directives(headers: dict[str, str]) -> dict[str, str]:
         value = value.strip()
         if value:
             name, _, setting = value.partition("=")
-            result[name.lower()] = setting.strip('"')
+            result[name.strip().lower()] = setting.strip().strip('"')
     return result
 
 
-def _no_store(headers: dict[str, str]) -> bool:
-    return "no-store" in _cache_directives(headers)
-
-
-def _has_freshness(headers: dict[str, str]) -> bool:
+def _storage_forbidden(headers: dict[str, str], *, shared: bool) -> bool:
     directives = _cache_directives(headers)
-    return bool({"max-age", "no-cache", "no-store"} & directives.keys()) or "expires" in headers
+    return "no-store" in directives or (shared and "private" in directives)
 
 
-def _cacheable(method: str, headers: dict[str, str], fallback: timedelta) -> bool:
+def _has_freshness(headers: dict[str, str], *, shared: bool) -> bool:
+    directives = _cache_directives(headers)
+    return (
+        bool({"max-age", "no-cache", "no-store"} & directives.keys())
+        or (shared and "s-maxage" in directives)
+        or "expires" in headers
+    )
+
+
+def _supported_vary(headers: dict[str, str]) -> bool:
     vary = {value.strip().lower() for value in headers.get("vary", "").split(",") if value.strip()}
-    if not vary <= {"accept", "accept-language", "content-type"} or _no_store(headers):
+    return vary <= {"accept", "accept-language", "content-type"}
+
+
+def _cacheable(
+    method: str, headers: dict[str, str], fallback: timedelta, *, shared: bool = False
+) -> bool:
+    if not _supported_vary(headers) or _storage_forbidden(headers, shared=shared):
         return False
     directives = _cache_directives(headers)
-    explicit = "max-age" in directives or "expires" in headers
+    explicit = (
+        "max-age" in directives or (shared and "s-maxage" in directives) or "expires" in headers
+    )
     return (method == "GET" and (fallback > timedelta() or "no-cache" in directives)) or explicit
 
 
-def _expiration(headers: dict[str, str], fallback: timedelta, now: datetime) -> datetime:
+def _expiration(
+    headers: dict[str, str], fallback: timedelta, now: datetime, *, shared: bool = False
+) -> datetime:
     directives = _cache_directives(headers)
     if "no-cache" in directives:
         return now
+    shared_age = shared and "s-maxage" in directives
     try:
-        duration = max(0, int(directives["max-age"]) - int(headers.get("age", "0")))
+        duration = max(
+            0,
+            int(directives["s-maxage" if shared_age else "max-age"])
+            - max(0, int(headers.get("age", "0"))),
+        )
         return now + timedelta(seconds=duration)
-    except (KeyError, ValueError):
-        pass
+    except (KeyError, OverflowError, ValueError):
+        if shared_age:
+            return now
     if "expires" in headers:
         # RFC 9111 5.3: an `Expires` a cache cannot read -- "0" above all -- names a time in the
         # past, so an unreadable one expires the entry instead of granting it the fallback

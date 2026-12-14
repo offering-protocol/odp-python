@@ -15,6 +15,7 @@ from offering_protocol.agent import (
     FederatedSearchRequest,
     ServiceClient,
 )
+from offering_protocol.agent.cache import CacheResource
 from offering_protocol.agent.client import (
     _cacheable,
     _expiration,
@@ -341,7 +342,7 @@ async def test_agent_collection_search_and_cache_header_edges() -> None:
     assert result.items[0].id == "plants"
 
     now = datetime.now(UTC)
-    assert _has_freshness({"expires": "tomorrow"})
+    assert _has_freshness({"expires": "tomorrow"}, shared=False)
     assert not _cacheable("GET", {"vary": "authorization"}, timedelta(hours=1))
     assert _cacheable("POST", {"cache-control": "max-age=10"}, timedelta())
     assert _expiration(
@@ -369,7 +370,7 @@ async def test_supporting_documents_use_the_dedicated_transport() -> None:
     )
     assert await client._supporting_json(
         "https://schemas.example/plant.json",
-        "schema",
+        CacheResource.OPENAPI_DOCUMENT,
         "application/schema+json",
         {"application/schema+json"},
         1_000,

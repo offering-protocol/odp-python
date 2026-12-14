@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, cast
 
+from offering_protocol.agent.cache import CacheResource
 from offering_protocol.agent.client import AgentError, ServiceClient
 from offering_protocol.core import (
     Collection,
@@ -273,7 +274,12 @@ async def _load_definitions(
             if kind is CapabilityKind.FILTERS
             else client._cache_fallbacks.sorts
         )
-        body = await client._linked_odp(target, fallback, parse_page)
+        resource = (
+            CacheResource.FILTER_DEFINITIONS
+            if kind is CapabilityKind.FILTERS
+            else CacheResource.SORT_DEFINITIONS
+        )
+        body = await client._linked_odp(target, fallback, parse_page, resource)
         page = parse_page(body)
         values.extend(page.items)
         if len({value.id for value in values} - existing) > budget:

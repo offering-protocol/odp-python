@@ -7,7 +7,16 @@ from offering_protocol.agent.agent import (
     FederatedSearchRequest,
     ServiceClientFactory,
 )
-from offering_protocol.agent.cache import Cache, CacheFallbacks, CacheRecord, MemoryCache
+from offering_protocol.agent.cache import (
+    AsyncCache,
+    Cache,
+    CacheFallbacks,
+    CacheRecord,
+    CacheRequest,
+    CacheResource,
+    CacheScope,
+    MemoryCache,
+)
 from offering_protocol.agent.capabilities import (
     CapabilityIssue,
     CapabilityKind,
@@ -37,9 +46,13 @@ from offering_protocol.agent.details import (
 __all__ = [
     "Agent",
     "AgentError",
+    "AsyncCache",
     "Cache",
     "CacheFallbacks",
     "CacheRecord",
+    "CacheRequest",
+    "CacheResource",
+    "CacheScope",
     "CapabilityIssue",
     "CapabilityKind",
     "CapabilityScope",

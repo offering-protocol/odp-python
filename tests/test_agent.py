@@ -15,7 +15,7 @@ from offering_protocol.agent import (
     TraversalOptions,
     UnsupportedOperationError,
 )
-from offering_protocol.agent.cache import CacheRecord, MemoryCache, utc_now
+from offering_protocol.agent.cache import CacheRecord, CacheResource, MemoryCache, utc_now
 from offering_protocol.agent.capabilities import (
     CapabilityScope,
     SearchCapabilityCatalog,
@@ -71,6 +71,18 @@ class OfflineTransport:
         return None
 
 
+def _supporting_key(client: ServiceClient) -> str:
+    return client._cache_request(
+        client._supporting_scope,
+        CacheResource.OPENAPI_DOCUMENT,
+        "GET",
+        "https://schemas.example/a",
+        "application/json",
+        b"",
+        timedelta(),
+    ).key
+
+
 @pytest.mark.asyncio
 async def test_agent_wraps_protocol_and_supporting_transport_failures() -> None:
     client = ServiceClient("https://demo.inflowpay.ai", transport=OfflineTransport())
@@ -85,7 +97,7 @@ async def test_agent_wraps_protocol_and_supporting_transport_failures() -> None:
     with pytest.raises(AgentError, match="supporting document request failed"):
         await supporting._supporting_json(
             "https://schemas.example/schema.json",
-            "attribute-schema",
+            CacheResource.ATTRIBUTE_SCHEMA,
             "application/schema+json",
             {"application/schema+json"},
             100,
@@ -546,7 +558,11 @@ async def test_supporting_document_security_and_cache_edges() -> None:
     client = ServiceClient("https://demo.inflowpay.ai", transport=QueueTransport())
     with pytest.raises(AgentError):
         await client._supporting_json(
-            "http://example.com/a", "schema", "application/json", {"application/json"}, 10
+            "http://example.com/a",
+            CacheResource.OPENAPI_DOCUMENT,
+            "application/json",
+            {"application/json"},
+            10,
         )
     with pytest.raises(AgentError):
         _decode_json_object(b"[")
@@ -559,9 +575,13 @@ async def test_supporting_document_security_and_cache_edges() -> None:
     assert _expiration({"cache-control": "no-cache"}, timedelta(seconds=1), now) == now
 
     cache = MemoryCache()
-    key = "anonymous:schema\nGET\nhttps://schemas.example/a\napplication/json"
+    revalidating = ServiceClient(
+        "https://demo.inflowpay.ai",
+        cache=cache,
+        supporting_transport=QueueTransport(response(b"", status=304)),
+    )
     cache.set(
-        key,
+        _supporting_key(revalidating),
         CacheRecord(
             b'{"type":"object"}',
             "one",
@@ -572,13 +592,12 @@ async def test_supporting_document_security_and_cache_edges() -> None:
             now,
         ),
     )
-    revalidating = ServiceClient(
-        "https://demo.inflowpay.ai",
-        cache=cache,
-        supporting_transport=QueueTransport(response(b"", status=304)),
-    )
     assert await revalidating._supporting_json(
-        "https://schemas.example/a", "schema", "application/json", {"application/json"}, 100
+        "https://schemas.example/a",
+        CacheResource.OPENAPI_DOCUMENT,
+        "application/json",
+        {"application/json"},
+        100,
     ) == {"type": "object"}
 
 
@@ -695,7 +714,7 @@ async def test_agent_remaining_traversal_and_supporting_document_edges() -> None
         with pytest.raises(AgentError, match=message):
             await support._supporting_json(
                 "https://schemas.example/a",
-                "schema",
+                CacheResource.OPENAPI_DOCUMENT,
                 "application/json",
                 {"application/json"},
                 10,
@@ -710,19 +729,29 @@ async def test_agent_remaining_traversal_and_supporting_document_edges() -> None
     )
     assert (
         await redirecting._supporting_json(
-            "https://schemas.example/a", "schema", "application/json", {"application/json"}, 10
+            "https://schemas.example/a",
+            CacheResource.OPENAPI_DOCUMENT,
+            "application/json",
+            {"application/json"},
+            10,
         )
         == {}
     )
 
     cached = MemoryCache()
     now = utc_now()
-    key = "anonymous:schema\nGET\nhttps://schemas.example/a\napplication/json"
-    cached.set(key, CacheRecord(b"{}", "one", now + timedelta(minutes=1), "", None, 200, now))
     fresh = ServiceClient("https://demo.inflowpay.ai", cache=cached, transport=QueueTransport())
+    cached.set(
+        _supporting_key(fresh),
+        CacheRecord(b"{}", "one", now + timedelta(minutes=1), "", None, 200, now),
+    )
     assert (
         await fresh._supporting_json(
-            "https://schemas.example/a", "schema", "application/json", {"application/json"}, 10
+            "https://schemas.example/a",
+            CacheResource.OPENAPI_DOCUMENT,
+            "application/json",
+            {"application/json"},
+            10,
         )
         == {}
     )
@@ -892,7 +921,24 @@ async def test_remaining_capability_and_cache_branches(monkeypatch: pytest.Monke
     cache = MemoryCache()
     stale = utc_now() - timedelta(minutes=2)
     target = "https://demo.inflowpay.ai/.well-known/odp"
-    key = ServiceClient("https://demo.inflowpay.ai")._cache_key("GET", target, b"")
+    conditional_transport = QueueTransport(
+        response(b"", headers={"cache-control": "no-store"}, status=304)
+    )
+    conditional = ServiceClient(
+        "https://demo.inflowpay.ai",
+        cache=cache,
+        cache_partition="fixture-account",
+        transport=conditional_transport,
+    )
+    key = conditional._cache_request(
+        conditional._catalog_scope,
+        CacheResource.SERVICE_DOCUMENT,
+        "GET",
+        target,
+        "",
+        b"",
+        conditional._cache_fallbacks.service_document,
+    ).key
     cache.set(
         key,
         CacheRecord(
@@ -904,15 +950,6 @@ async def test_remaining_capability_and_cache_branches(monkeypatch: pytest.Monke
             200,
             stale - timedelta(minutes=1),
         ),
-    )
-    conditional_transport = QueueTransport(
-        response(b"", headers={"cache-control": "no-store"}, status=304)
-    )
-    conditional = ServiceClient(
-        "https://demo.inflowpay.ai",
-        cache=cache,
-        cache_partition="anonymous",
-        transport=conditional_transport,
     )
     assert (await conditional.inspect()).freshness is Freshness.REVALIDATED
     assert conditional_transport.requests[0].headers["if-modified-since"] == "yesterday"
@@ -940,11 +977,6 @@ async def test_remaining_capability_and_cache_branches(monkeypatch: pytest.Monke
     assert not (await posted.search_offerings(OfferingSearchRequest(query="x"))).items
 
     support_cache = MemoryCache()
-    support_key = "anonymous:schema\nGET\nhttps://schemas.example/a\napplication/json"
-    support_cache.set(
-        support_key,
-        CacheRecord(b"{}", None, stale, "", "yesterday", 200, stale),
-    )
     supporting = ServiceClient(
         "https://demo.inflowpay.ai",
         cache=support_cache,
@@ -952,9 +984,17 @@ async def test_remaining_capability_and_cache_branches(monkeypatch: pytest.Monke
             response(b"", headers={"cache-control": "no-store"}, status=304)
         ),
     )
+    support_cache.set(
+        _supporting_key(supporting),
+        CacheRecord(b"{}", None, stale, "", "yesterday", 200, stale),
+    )
     assert (
         await supporting._supporting_json(
-            "https://schemas.example/a", "schema", "application/json", {"application/json"}, 10
+            "https://schemas.example/a",
+            CacheResource.OPENAPI_DOCUMENT,
+            "application/json",
+            {"application/json"},
+            10,
         )
         == {}
     )
@@ -967,7 +1007,11 @@ async def test_remaining_capability_and_cache_branches(monkeypatch: pytest.Monke
     )
     assert (
         await cacheable_support._supporting_json(
-            "https://schemas.example/a", "schema", "application/json", {"application/json"}, 10
+            "https://schemas.example/a",
+            CacheResource.OPENAPI_DOCUMENT,
+            "application/json",
+            {"application/json"},
+            10,
         )
         == {}
     )
@@ -981,7 +1025,11 @@ async def test_remaining_capability_and_cache_branches(monkeypatch: pytest.Monke
     )
     with pytest.raises(AgentError, match="five redirects"):
         await bounded_support._supporting_json(
-            "https://schemas.example/a", "schema", "application/json", {"application/json"}, 10
+            "https://schemas.example/a",
+            CacheResource.OPENAPI_DOCUMENT,
+            "application/json",
+            {"application/json"},
+            10,
         )
 
     request_action = Action(

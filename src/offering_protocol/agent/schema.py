@@ -10,6 +10,7 @@ from jsonschema.validators import Draft202012Validator, validator_for
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 
+from offering_protocol.agent.cache import CacheResource
 from offering_protocol.agent.client import AgentError, ServiceClient, _decode_json_object
 
 _DIALECT = "https://json-schema.org/draft/2020-12/schema"
@@ -30,7 +31,11 @@ class ResolvedSchema:
     validator: SchemaValidator
 
 
-async def resolve_schema(client: ServiceClient, target: str) -> ResolvedSchema:
+async def resolve_schema(
+    client: ServiceClient,
+    target: str,
+    resource: CacheResource = CacheResource.ATTRIBUTE_SCHEMA,
+) -> ResolvedSchema:
     root_url = _document_url(target)
     documents: dict[str, dict[str, object]] = {}
     retrievals: dict[str, str] = {}
@@ -46,7 +51,7 @@ async def resolve_schema(client: ServiceClient, target: str) -> ResolvedSchema:
             raise AgentError("ODP Attribute Schema graph exceeds eight reference levels")
         response = await client._supporting_document(
             document_url,
-            "attribute-schema",
+            resource,
             "application/schema+json",
             {"application/schema+json"},
             _MAXIMUM_DOCUMENT_BYTES,

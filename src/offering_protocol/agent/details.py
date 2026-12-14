@@ -9,6 +9,7 @@ from urllib.parse import urljoin, urlsplit
 from jsonschema.exceptions import SchemaError
 from referencing.exceptions import Unresolvable
 
+from offering_protocol.agent.cache import CacheResource
 from offering_protocol.agent.client import AgentError, ServiceClient
 from offering_protocol.agent.schema import resolve_schema
 from offering_protocol.core import (
@@ -117,13 +118,15 @@ async def resolve_action(client: ServiceClient, offering_id: str, action_id: str
             target = _resolve_https_reference(
                 action.http.request.schema_.url, client.service_origin
             )
-            request_schema = (await resolve_schema(client, target)).schema
+            request_schema = (
+                await resolve_schema(client, target, CacheResource.ACTION_REQUEST_SCHEMA)
+            ).schema
         return ResolvedAction(action=action, request_schema=request_schema)
     if action.openapi is None:
         raise AgentError("ODP Action has no usable target")
     document = await client._supporting_json(
         action.openapi.url,
-        "openapi",
+        CacheResource.OPENAPI_DOCUMENT,
         "application/vnd.oai.openapi+json;version=3.1, application/json;q=0.9",
         {"application/vnd.oai.openapi+json", "application/json"},
         _MAXIMUM_OPENAPI_BYTES,

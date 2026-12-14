@@ -321,12 +321,15 @@ invoke the resolved target.
 Clients with a supplied `transport` use separate cache partitions by default. To share cached
 responses between these clients, explicitly supply the same `cache_partition` only when they use
 the same authentication context. Create a new client or select a new partition when changing
-credentials. SDK-owned anonymous transports can share their anonymous partition.
+credentials. SDK-owned anonymous transports can share their anonymous partition, but cannot retain
+private responses. An injected supporting transport uses its own per-client partition and must
+remain credential-free.
 
-`MemoryCache` is the default process-local cache. Implement the `Cache` protocol when representations
-must survive process restarts or share storage across workers. A custom `Transport` implements
-asynchronous `send()` and `aclose()` methods. Caller-provided caches and transports remain owned by
-the caller.
+`MemoryCache` is the default process-local cache. Keep `cache` for synchronous, non-blocking
+adapters, or supply `async_cache` for storage that needs awaited I/O. An `AsyncCache` receives a
+`CacheRequest` with an opaque lookup key, resource class, and access scope. A custom `Transport`
+implements asynchronous `send()` and `aclose()` methods. Caller-provided caches and transports
+remain owned by the caller.
 
 `HttpRequest.maximum_response_bytes` gives a custom transport the response budget. Enforce it while
 reading, rather than buffering the complete response first. The built-in transport closes responses

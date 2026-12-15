@@ -283,7 +283,9 @@ async def test_redirected_schema_uses_final_url_even_from_cache(identifier: str 
     root = {"$schema": DIALECT, "$ref": "child.json", **({"$id": identifier} if identifier else {})}
     child = {"$schema": DIALECT, "type": "string"}
     transport = QueueTransport(
-        response("", status=302, headers={"location": "/v2/root.json"}),
+        response(
+            "", status=302, headers={"location": "/v2/root.json", "cache-control": "max-age=60"}
+        ),
         response(json.dumps(root), content_type="application/schema+json"),
         response(json.dumps(child), content_type="application/schema+json"),
     )

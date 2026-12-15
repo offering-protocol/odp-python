@@ -289,6 +289,33 @@ async with Agent() as agent:
             print(event.service.name, event.issue)
 ```
 
+For provider counts, call `search_offering_results_across_services` with a query or filters and
+the desired refinement identifiers. It returns a `ServiceSearchResult` for each Service in Directory
+order, including empty searches. Each `ResolvedRefinement` pairs the Service's initial page group
+with its effective Filter Definition. Counts describe candidate values across the logical search
+and are independent of the item cap. Keep counts separate across Services, even for identical
+filter identifiers. A missing or incompatible definition leaves the Offerings available with a
+scoped `DiscoveryIssue`. Resolving definitions can require linked capability or Collection reads.
+
+```python
+async with Agent() as agent:
+    results = await agent.search_offering_results_across_services(
+        FederatedSearchRequest(offerings=OfferingSearchRequest(query="plant", refinements=["size"]))
+    )
+    for result in results:
+        for refinement in result.refinements:
+            for bucket in refinement.group.values:
+                print(
+                    result.service.name,
+                    refinement.definition.title,
+                    bucket.value,
+                    bucket.count,
+                    bucket.count_relation,
+                )
+        for issue in result.issues:
+            print(result.service.name, issue.filter_id, issue.code, issue.status, issue.message)
+```
+
 ### Search capabilities and Actions
 
 Search capability resolution combines inline and linked Filter and Sort definitions into the
@@ -329,13 +356,25 @@ remain credential-free.
 adapters, or supply `async_cache` for storage that needs awaited I/O. An `AsyncCache` receives a
 `CacheRequest` with an opaque lookup key, resource class, and access scope. A custom `Transport`
 implements asynchronous `send()` and `aclose()` methods. Caller-provided caches and transports
-remain owned by the caller.
+remain owned by the caller. Concurrent cache misses use independent requests. Only anonymous
+shared reads honor `s-maxage`. POST responses require explicit freshness. Stale searches use an
+unconditional POST. Redirects that change the method to GET allow conditional validation of the
+GET target. A redirect route can be reused only until the earliest explicit hop expiry. Missing
+freshness requires checking the source
+again. Validators stay with the effective URL and method. Cache adapters that serialize records
+should retain `final_method` and `redirect_expires`.
 
 `HttpRequest.maximum_response_bytes` gives a custom transport the response budget. Enforce it while
 reading, rather than buffering the complete response first. The built-in transport closes responses
 on overflow, read failure, and cancellation. A successful response exceeding its budget raises
 `TransportError` with `code="RESPONSE_LIMIT_EXCEEDED"`; `ServiceClient` preserves that code on
-`AgentError`. Oversized error bodies are discarded while retaining the HTTP status and headers.
+`AgentError`. Directory callers receive the same code on `TransportError` or on `DirectoryError` for a
+buffered response from a custom transport. Check `error.code == "RESPONSE_LIMIT_EXCEEDED"` for
+byte overflow. Malformed documents and interrupted success bodies do not carry this code.
+Oversized or interrupted HTTP failure bodies are discarded while retaining the status and headers
+on `DirectoryRequestError` or `ServiceRequestError`. Federated Directory failures expose `code`
+and `status` on `AgentError`. Per-Service failures expose them on `DiscoveryEvent` or
+`DiscoveryIssue`, and optional reads on `CapabilityIssue` or `OfferingIssue`.
 
 The built-in HTTP transport resolves and validates every destination before connecting, pins the
 connection to a validated public address, does not inherit proxy settings from the environment, and

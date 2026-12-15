@@ -52,6 +52,8 @@ class CacheRecord:
     last_modified: str | None
     status: int
     stored: datetime
+    final_method: str | None = None
+    redirect_expires: datetime | None = None
 
 
 class Cache(Protocol):

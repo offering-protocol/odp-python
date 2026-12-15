@@ -107,9 +107,10 @@ class TraversalOptions:
 class AgentError(RuntimeError):
     """Base error for Service discovery operations."""
 
-    def __init__(self, message: str, *, code: str | None = None) -> None:
+    def __init__(self, message: str, *, code: str | None = None, status: int | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.status = status
 
 
 class UnsupportedOperationError(AgentError):
@@ -130,6 +131,64 @@ class _FetchedResponse:
     body: bytes
     final_url: str
     freshness: Freshness
+
+
+class _Route:
+    """Keep the redirect lifetime independent of the target representation."""
+
+    def __init__(
+        self, method: str, url: str, cached: CacheRecord | None, now: datetime, shared: bool
+    ) -> None:
+        self.method = method
+        self.url = url
+        self.now = now
+        self.shared = shared
+        self.expires: datetime | None = None
+        self.store = True
+        self.cached = cached
+        if cached is not None:
+            if not cached.final_url:
+                self.cached = replace(cached, final_url=url)
+            elif cached.final_url != url or cached.redirect_expires is not None:
+                if not cached.final_method or derive_service_origin(
+                    cached.final_url
+                ) != derive_service_origin(url):
+                    self.cached = None
+                elif cached.redirect_expires and now < cached.redirect_expires:
+                    self.url = cached.final_url
+                    self.method = cached.final_method
+                    self.expires = cached.redirect_expires
+
+    def match(self) -> CacheRecord | None:
+        record = self.cached
+        if (
+            record
+            and record.final_url == self.url
+            and (record.final_method or self.method) == self.method
+        ):
+            return record
+        return None
+
+    def validators(self) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        record = self.match()
+        if record and self.method == "GET":
+            if record.etag:
+                headers["if-none-match"] = record.etag
+            if record.last_modified:
+                headers["if-modified-since"] = record.last_modified
+        return headers
+
+    def follow(self, url: str, response: HttpResponse) -> None:
+        headers = response.headers
+        if _storage_forbidden(headers, shared=self.shared) or not _supported_vary(headers):
+            self.store = False
+            self.cached = None
+        expiry = _expiration(headers, timedelta(), self.now, shared=self.shared)
+        self.expires = min(self.expires or expiry, expiry)
+        self.url = url
+        if response.status in {301, 302, 303}:
+            self.method = "GET"
 
 
 class ServiceClient:
@@ -490,27 +549,17 @@ class ServiceClient:
         shared = request.scope.partition is None
         cached = await self._cache.get(request)
         now = utc_now()
+        route = _Route(method, target, cached, now, shared)
+        cached = route.match()
         if cached is not None and now < cached.expires:
-            return _FetchedResponse(cached.body, cached.final_url, Freshness.FRESH)
-        headers: dict[str, str] = {}
-        request_target = target
-        if cached is not None:
-            if derive_service_origin(cached.final_url) == derive_service_origin(target):
-                request_target = cached.final_url
-            if cached.etag:
-                headers["if-none-match"] = cached.etag
-            if cached.last_modified:
-                headers["if-modified-since"] = cached.last_modified
-        response, final_url = await self._request_raw(
-            method, request_target, body, headers, maximum_bytes
-        )
+            return _FetchedResponse(cached.body, route.url, Freshness.FRESH)
+        response = await self._request_raw(route, body, maximum_bytes)
+        final_url = route.url
         if response.status == 304:
-            return await self._revalidate(
-                request, cached, response.headers, final_url, fallback, now
-            )
+            return await self._revalidate(request, route, response.headers, fallback)
         response = _consume(response, maximum_bytes, maximum_depth)
         _invoke_parser(parser, response.body)
-        if _cacheable(method, response.headers, fallback, shared=shared):
+        if route.store and _cacheable(method, response.headers, fallback, shared=shared):
             await self._cache.set(
                 request,
                 CacheRecord(
@@ -520,6 +569,8 @@ class ServiceClient:
                     final_url=final_url,
                     last_modified=response.headers.get("last-modified"),
                     status=response.status,
+                    final_method=route.method,
+                    redirect_expires=route.expires,
                     stored=now,
                 ),
             )
@@ -530,13 +581,14 @@ class ServiceClient:
     async def _revalidate(
         self,
         request: CacheRequest,
-        cached: CacheRecord | None,
+        route: _Route,
         headers: dict[str, str],
-        final_url: str,
         fallback: timedelta,
-        now: datetime,
     ) -> _FetchedResponse:
-        if cached is None:
+        now, final_url = route.now, route.url
+        cached = route.match()
+        if cached is None or not route.validators():
+            await self._cache.delete(request)
             raise AgentError("ODP response returned 304 without a cached representation")
         etag = headers.get("etag")
         if etag is not None and etag != cached.etag:
@@ -558,18 +610,21 @@ class ServiceClient:
                 cached,
                 expires=expires,
                 final_url=final_url,
+                redirect_expires=route.expires,
+                final_method=route.method,
                 last_modified=headers.get("last-modified", cached.last_modified),
                 stored=now,
             ),
         )
         return _FetchedResponse(cached.body, final_url, Freshness.REVALIDATED)
 
-    async def _request_raw(
-        self, method: str, target: str, body: bytes, conditional: dict[str, str], maximum_bytes: int
-    ) -> tuple[HttpResponse, str]:
-        redirect_origin = derive_service_origin(target)
+    async def _request_raw(self, route: _Route, body: bytes, maximum_bytes: int) -> HttpResponse:
+        redirect_origin = derive_service_origin(route.url)
         for redirects in range(_MAXIMUM_REDIRECTS + 1):
-            headers = {"accept": MEDIA_TYPE, **conditional}
+            method, target = route.method, route.url
+            if method == "GET":
+                body = b""
+            headers = {"accept": MEDIA_TYPE, **route.validators()}
             if self._accept_language:
                 headers["accept-language"] = self._accept_language
             if body:
@@ -581,7 +636,7 @@ class ServiceClient:
             except TransportError as error:
                 raise AgentError(f"ODP Service request failed: {error}", code=error.code) from error
             if response.status not in {301, 302, 303, 307, 308}:
-                return response, target
+                return response
             if redirects == _MAXIMUM_REDIRECTS:
                 raise AgentError("ODP response exceeded five redirects")
             location = response.headers.get("location")
@@ -590,9 +645,7 @@ class ServiceClient:
             next_target = urljoin(target, location)
             if derive_service_origin(next_target) != redirect_origin:
                 raise AgentError("ODP redirect changed Service origin")
-            if response.status == 303 or (response.status in {301, 302} and method == "POST"):
-                method, body = "GET", b""
-            target = next_target
+            route.follow(next_target, response)
         raise AgentError("ODP response exceeded its redirect limit")  # pragma: no cover
 
     async def _linked_odp(
@@ -641,16 +694,13 @@ class ServiceClient:
         shared = request.scope.partition is None
         cached = await self._cache.get(request)
         now = utc_now()
+        route = _Route("GET", target, cached, now, shared)
+        cached = route.match()
         if cached is not None and now < cached.expires:
-            return _FetchedResponse(cached.body, cached.final_url, Freshness.FRESH)
-        conditional: dict[str, str] = {}
-        if cached is not None:
-            if cached.etag:
-                conditional["if-none-match"] = cached.etag
-            if cached.last_modified:
-                conditional["if-modified-since"] = cached.last_modified
+            return _FetchedResponse(cached.body, route.url, Freshness.FRESH)
         visited: set[str] = set()
         for redirects in range(_MAXIMUM_REDIRECTS + 1):
+            current = route.url
             if current in visited:
                 raise AgentError("ODP supporting document contains a redirect loop")
             visited.add(current)
@@ -659,7 +709,7 @@ class ServiceClient:
                     HttpRequest(
                         "GET",
                         current,
-                        {"accept": accept, **conditional},
+                        {"accept": accept, **route.validators()},
                         maximum_response_bytes=maximum_bytes,
                     )
                 )
@@ -680,12 +730,10 @@ class ServiceClient:
                     raise AgentError(
                         "ODP supporting document redirect must remain on the same origin"
                     )
-                current = target_url
+                route.follow(target_url, response)
                 continue
             if response.status == 304:
-                return await self._revalidate(
-                    request, cached, response.headers, current, fallback, now
-                )
+                return await self._revalidate(request, route, response.headers, fallback)
             if not 200 <= response.status < 300:
                 raise ServiceRequestError(
                     response.status,
@@ -702,7 +750,7 @@ class ServiceClient:
             if maximum_depth is not None:
                 _require_depth(response.body, maximum_depth, "ODP supporting document")
             _decode_json_object(response.body)
-            if _cacheable("GET", response.headers, fallback, shared=shared):
+            if route.store and _cacheable("GET", response.headers, fallback, shared=shared):
                 await self._cache.set(
                     request,
                     CacheRecord(
@@ -712,6 +760,8 @@ class ServiceClient:
                         final_url=current,
                         last_modified=response.headers.get("last-modified"),
                         status=response.status,
+                        final_method=route.method,
+                        redirect_expires=route.expires,
                         stored=now,
                     ),
                 )

@@ -95,17 +95,13 @@ class HttpxTransport:
                         if success
                         else min(request.maximum_response_bytes, 16_384)
                     )
-                    async for chunk in response.aiter_bytes():
-                        if len(chunk) > maximum - len(body):
-                            if success:
-                                raise TransportError(
-                                    "HTTP response exceeds its byte limit",
-                                    code="RESPONSE_LIMIT_EXCEEDED",
-                                )
-                            # Preserve the HTTP failure without exposing truncated error JSON.
-                            body.clear()
-                            break
-                        body.extend(chunk)
+                    try:
+                        body = await _read_body(response, maximum)
+                    except (TransportError, httpx.HTTPError, OSError, ValueError):
+                        if success:
+                            raise
+                        # Once the status is known, discard incomplete error documents.
+                        body.clear()
                 return HttpResponse(
                     status=response.status_code,
                     headers={name.lower(): value for name, value in response.headers.items()},
@@ -122,6 +118,25 @@ class HttpxTransport:
         for client in self._clients.values():
             await client.aclose()
         self._clients.clear()
+
+
+async def _read_body(response: httpx.Response, maximum: int) -> bytearray:
+    length = response.headers.get("content-length", "").lstrip("0")
+    if (
+        response.headers.get("content-encoding", "identity").lower() == "identity"
+        and "transfer-encoding" not in response.headers
+        and length.isdecimal()
+        and (len(length), length) > (len(str(maximum)), str(maximum))
+    ):
+        raise TransportError("HTTP response exceeds its byte limit", code="RESPONSE_LIMIT_EXCEEDED")
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(chunk) > maximum - len(body):
+            raise TransportError(
+                "HTTP response exceeds its byte limit", code="RESPONSE_LIMIT_EXCEEDED"
+            )
+        body.extend(chunk)
+    return body
 
 
 async def _pinned_target(url: str, allow_local_network: bool) -> tuple[str, str, str]:

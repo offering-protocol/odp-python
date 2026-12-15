@@ -951,8 +951,9 @@ async def test_remaining_capability_and_cache_branches(monkeypatch: pytest.Monke
             stale - timedelta(minutes=1),
         ),
     )
-    assert (await conditional.inspect()).freshness is Freshness.REVALIDATED
-    assert conditional_transport.requests[0].headers["if-modified-since"] == "yesterday"
+    with pytest.raises(AgentError, match="without a cached"):
+        await conditional.inspect()
+    assert "if-modified-since" not in conditional_transport.requests[0].headers
 
     uncached = ServiceClient(
         "https://demo.inflowpay.ai", transport=QueueTransport(response(b"", status=304))

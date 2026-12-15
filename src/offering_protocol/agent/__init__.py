@@ -4,8 +4,11 @@ from offering_protocol.agent.agent import (
     Agent,
     DefaultServiceClientFactory,
     DiscoveryEvent,
+    DiscoveryIssue,
     FederatedSearchRequest,
+    ResolvedRefinement,
     ServiceClientFactory,
+    ServiceSearchResult,
 )
 from offering_protocol.agent.cache import (
     AsyncCache,
@@ -61,6 +64,7 @@ __all__ = [
     "DiscoveredHttpAction",
     "DiscoveredOpenApiAction",
     "DiscoveryEvent",
+    "DiscoveryIssue",
     "FederatedSearchRequest",
     "Freshness",
     "Inspection",
@@ -69,11 +73,13 @@ __all__ = [
     "OfferingIssue",
     "OfferingIssueScope",
     "ResolvedAction",
+    "ResolvedRefinement",
     "ResolvedSortDefinition",
     "SearchCapabilityCatalog",
     "ServiceClient",
     "ServiceClientFactory",
     "ServiceRequestError",
+    "ServiceSearchResult",
     "TraversalOptions",
     "UnsupportedOperationError",
 ]

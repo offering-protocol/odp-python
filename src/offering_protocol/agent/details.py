@@ -37,6 +37,8 @@ class OfferingIssue:
     scope: OfferingIssueScope
     message: str
     action_id: str | None = None
+    code: str | None = None
+    status: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +105,14 @@ async def get_offering_details(client: ServiceClient, identifier: str) -> Offeri
         except (AgentError, ValueError, SchemaError, Unresolvable) as error:
             attribute_schema = None
             offering = offering.model_copy(update={"attributes": {}})
-            issues.append(OfferingIssue(OfferingIssueScope.ATTRIBUTE_SCHEMA, str(error)))
+            issues.append(
+                OfferingIssue(
+                    OfferingIssueScope.ATTRIBUTE_SCHEMA,
+                    str(error),
+                    code=error.code if isinstance(error, AgentError) else None,
+                    status=error.status if isinstance(error, AgentError) else None,
+                )
+            )
     return OfferingDetails(tuple(actions), attribute_schema, tuple(issues), offering)
 
 

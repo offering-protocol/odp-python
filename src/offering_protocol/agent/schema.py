@@ -60,7 +60,9 @@ async def resolve_schema(
         _require_schema(document)
         graph_bytes += len(response.body)
         if graph_bytes > _MAXIMUM_GRAPH_BYTES:
-            raise AgentError("ODP Attribute Schema graph exceeds its byte limit")
+            raise AgentError(
+                "ODP Attribute Schema graph exceeds its byte limit", code="RESPONSE_LIMIT_EXCEEDED"
+            )
         documents[document_url] = document
         retrievals[document_url] = response.final_url
         for reference_url in _schema_references(document, response.final_url):

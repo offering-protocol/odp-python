@@ -47,6 +47,10 @@ _RFC_3339 = re.compile(
 class DirectoryError(RuntimeError):
     """Base error for canonical Directory operations."""
 
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
 
 class DirectoryRequestError(DirectoryError):
     def __init__(self, status: int, message: str, headers: dict[str, str]) -> None:
@@ -360,7 +364,9 @@ def _consume_response(response: HttpResponse) -> HttpResponse:
             response.headers,
         )
     if len(response.body) > _MAXIMUM_RESPONSE_BYTES:
-        raise DirectoryError("Directory response exceeds 524288 bytes")
+        raise DirectoryError(
+            "Directory response exceeds 524288 bytes", code="RESPONSE_LIMIT_EXCEEDED"
+        )
     content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if content_type != "application/json":
         raise DirectoryError("Directory response must use application/json")

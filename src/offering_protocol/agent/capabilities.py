@@ -44,6 +44,8 @@ class CapabilityIssue:
     kind: CapabilityKind
     message: str
     scope: CapabilityScope
+    code: str | None = None
+    status: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,7 +206,7 @@ async def _add_source(
         if len(target) - len(shared) + len(accepted) > maximum:
             raise AgentError(f"Effective {kind.value} exceed their limit")
     except AgentError as error:
-        result.issues.append(CapabilityIssue(kind, str(error), scope))
+        result.issues.append(CapabilityIssue(kind, str(error), scope, error.code, error.status))
         return
     for identifier in shared:
         target.pop(identifier, None)

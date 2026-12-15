@@ -5,7 +5,7 @@ from datetime import timedelta
 
 import pytest
 
-from helpers import SERVICE_DOCUMENT, QueueTransport, response
+from helpers import OFFERING_PAGE, SERVICE_DOCUMENT, QueueTransport, response
 from offering_protocol.agent import (
     AgentError,
     CacheFallbacks,
@@ -16,6 +16,7 @@ from offering_protocol.agent import (
     MemoryCache,
     ServiceClient,
 )
+from offering_protocol.directory import HttpRequest, HttpResponse
 
 _ORIGIN = "https://demo.inflowpay.ai"
 _SCHEMA = "https://schemas.example/catalog.json"
@@ -209,3 +210,36 @@ async def test_service_document_cache_respects_fallback_and_destination_policy()
 def test_sync_and_async_adapters_cannot_both_be_selected() -> None:
     with pytest.raises(ValueError, match="cache or async_cache"):
         ServiceClient(_ORIGIN, cache=MemoryCache(), async_cache=RecordingCache())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resource", ["inspect", "catalog", "supporting"])
+async def test_concurrent_custom_reads_remain_partitioned(resource: str) -> None:
+    cache = RecordingCache()
+    barrier = asyncio.Barrier(2)
+
+    class ConcurrentTransport(QueueTransport):
+        async def send(self, request: HttpRequest) -> HttpResponse:
+            await barrier.wait()
+            return await super().send(request)
+
+    async def read(name: str) -> str:
+        document = response(SERVICE_DOCUMENT.replace("Indica Flowers", name))
+        page = response(OFFERING_PAGE.replace("Rubber Plant", name))
+        schema = response(f'{{"name":"{name}"}}', content_type="application/json")
+        transport = ConcurrentTransport(document, page)
+        client = ServiceClient(
+            _ORIGIN,
+            async_cache=cache,
+            transport=transport,
+            supporting_transport=ConcurrentTransport(schema),
+        )
+        if resource == "inspect":
+            return (await client.inspect()).document.name
+        if resource == "catalog":
+            return (await client.list_offerings()).items[0].name
+        return str((await _read_schema(client))["name"])
+
+    async with asyncio.timeout(5):
+        assert list(await asyncio.gather(read("Alpha"), read("Beta"))) == ["Alpha", "Beta"]
+    assert len({key.key for key in cache.writes}) == len(cache.writes)

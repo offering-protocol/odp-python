@@ -350,8 +350,11 @@ class ServiceClient:
         request: OfferingSearchRequest,
         representation: Representation = Representation.TERSE,
     ) -> OfferingPage[Offering]:
-        page, _ = await self._search_offerings(request, representation)
-        return page
+        from offering_protocol.agent.agent import _resolve_refinements
+
+        page, catalog = await self._search_offerings(request, representation)
+        resolved, _ = _resolve_refinements(request, page.refinements, catalog)
+        return page.model_copy(update={"refinements": [entry.group for entry in resolved]})
 
     async def _search_offerings(
         self, request: OfferingSearchRequest, representation: Representation

@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import pytest
@@ -6,6 +7,7 @@ from helpers import OFFERING, SERVICE_DOCUMENT, QueueTransport, response
 from offering_protocol.agent import Agent, FederatedSearchRequest, ServiceClient
 from offering_protocol.core import OfferingSearchRequest
 from offering_protocol.directory import DirectoryClient, DirectoryService
+from offering_protocol.directory.transport import HttpRequest, HttpResponse
 
 pytestmark = pytest.mark.asyncio
 
@@ -54,7 +56,7 @@ def provider(
     if more:
         page["next"] = "/odp/offerings?cursor=next"
     continuation = {
-        **page,
+        "odp_version": "1.0",
         "items": [json.loads(OFFERING.replace("rubber-plant", name)) for name in ["fern", "rose"]],
     }
     return QueueTransport(
@@ -179,3 +181,90 @@ async def test_linked_definition_limit_preserves_items() -> None:
     client.responses[2] = response("x" * 524289)
     (result,) = await agent_for(client).search_offering_results_across_services(REQUEST)
     assert result.offerings and result.issues[0].code == "RESPONSE_LIMIT_EXCEEDED"
+
+
+@pytest.mark.parametrize("browse", [False, True])
+@pytest.mark.parametrize("scenario", ["429", "invalid", "groups", "first", "cap", "third"])
+async def test_partial_discovery(browse: bool, scenario: str) -> None:
+    request = FederatedSearchRequest(
+        offerings=OfferingSearchRequest() if browse else REQUEST.offerings,
+        max_offerings_per_service=10 if scenario == "cap" else 12,
+    )
+    ids = [f"plant{i}" for i in range(10)]
+    expected = [] if scenario == "first" else ids + (["extra"] if scenario == "third" else [])
+    for grouped in (True, False):
+        a = provider("integer", 5, more=True)
+        page = json.loads(a.responses[1].body)
+        if browse:
+            del page["refinements"]
+        page["items"] = [{"id": identifier, "name": "Plant"} for identifier in ids]
+        failure = response("", status=429, headers={"retry-after": "60"})
+        a.responses[1] = failure if scenario == "first" else response(json.dumps(page))
+        a.responses[2] = failure
+        if scenario == "invalid":
+            a.responses[2] = response(
+                '{"odp_version":"1.0","items":[{"id":"bad","name":"Bad"},{}]}'
+            )
+        if scenario == "groups":
+            a.responses[2] = response(
+                json.dumps(
+                    {
+                        "odp_version": "1.0",
+                        "items": [{"id": "bad", "name": "Bad"}],
+                        "refinements": [
+                            {"filter_id": "size", "values": [{"value": 5, "count": 2}]}
+                        ],
+                    }
+                )
+            )
+        if scenario == "third":
+            a.responses[2] = response(
+                '{"odp_version":"1.0","items":[{"id":"extra","name":"Extra"}],"next":"/third"}'
+            )
+            a.responses.append(failure)
+        agent = agent_for(a, provider("string"))
+        if grouped:
+            first, second = await agent.search_offering_results_across_services(request)
+            assert first.service.name == "Shop 0"
+            assert [item.id for item in first.offerings] == expected
+            if browse or scenario == "first":
+                assert not first.refinements
+            else:
+                assert first.refinements[0].group.values[0].count == 27
+            assert [item.id for item in second.offerings] == ["rubber-plant"] and not second.issues
+            statuses = [issue.status for issue in first.issues]
+        else:
+            events = await agent.search_offerings_across_services(request)
+            assert events[-1].service.name == "Shop 1" and events[-1].offering
+            assert events[-1].offering.id == "rubber-plant"
+            assert all(e.service.name == "Shop 0" for e in events[:-1])
+            assert [e.offering.id for e in events[:-1] if e.offering] == expected
+            statuses = [e.status for e in events if e.issue is not None]
+            if statuses:
+                assert events[-2].issue is not None
+        assert statuses == (
+            [] if scenario == "cap" else [None if scenario in {"invalid", "groups"} else 429]
+        )
+        assert [r.method for r in a.requests] == ["GET", "GET" if browse else "POST"] + ["GET"] * (
+            0 if scenario in {"first", "cap"} else 2 if scenario == "third" else 1
+        )
+
+
+async def test_cancel_continuation() -> None:
+    started = asyncio.Event()
+
+    class Waiting(QueueTransport):
+        async def send(self, request: HttpRequest) -> HttpResponse:
+            if len(self.requests) == 2:
+                self.requests.append(request)
+                started.set()
+                await asyncio.Event().wait()
+            return await super().send(request)
+
+    a = Waiting(*provider("integer", 5, more=True).responses)
+    task = asyncio.create_task(agent_for(a).search_offering_results_across_services(REQUEST))
+    await asyncio.wait_for(started.wait(), timeout=3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(a.requests) == 3

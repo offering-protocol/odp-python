@@ -296,6 +296,9 @@ with its effective Filter Definition. Counts describe candidate values across th
 and are independent of the item cap. Keep counts separate across Services, even for identical
 filter identifiers. A missing or incompatible definition leaves the Offerings available with a
 scoped `DiscoveryIssue`. Resolving definitions can require linked capability or Collection reads.
+If a continuation fails, the Service retains validated Offerings and resolved initial groups.
+Check `result.issues` even when items are present. Flattened discovery reports the issue after
+the retained Offerings.
 
 ```python
 async with Agent() as agent:

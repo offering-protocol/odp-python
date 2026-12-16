@@ -124,7 +124,7 @@ class Agent:
     async def search_offering_results_across_services(
         self, request: FederatedSearchRequest
     ) -> list[ServiceSearchResult]:
-        """Return one result per Service, including empty searches and scoped failures."""
+        """Retain validated Service pages alongside continuation issues."""
         return await self._search(request, resolve=True)
 
     async def _search(
@@ -175,21 +175,29 @@ async def _search_service(
     resolve: bool,
 ) -> ServiceSearchResult:
     options = TraversalOptions(max_items=maximum, max_pages=16)
-    if not _has_search(request):
-        items = await client.list_all_offerings(Representation.TERSE, 0, options)
-        return ServiceSearchResult(service, tuple(items))
-    if not resolve:
-        items = await client.search_all_offerings(request, Representation.TERSE, options)
-        return ServiceSearchResult(service, tuple(items))
-    first = await client.search_offerings(request)
-    offerings = tuple(await client._collect_offerings(first, options))
-    if not first.refinements:
-        return ServiceSearchResult(service, offerings)
+    search = _has_search(request)
+    first = (
+        await client.search_offerings(request, Representation.TERSE)
+        if search
+        else await client.list_offerings(Representation.TERSE, 0)
+    )
+    items: list[Offering] = []
+    issues: list[DiscoveryIssue] = []
+    try:
+        await client._append_offerings(first, options, items, federated=True)
+    except Exception as error:
+        issues.append(_issue(error))
+    offerings = tuple(items)
+    if not resolve or not search or not first.refinements:
+        return ServiceSearchResult(service, offerings, issues=tuple(issues))
     try:
         catalog = await client.get_offering_search_capabilities(request.collection_id or None)
     except (AgentError, ValueError) as error:
-        return ServiceSearchResult(service, offerings, issues=(_issue(error),))
-    issues = [DiscoveryIssue(issue.message, issue.code, issue.status) for issue in catalog.issues]
+        issues.append(_issue(error))
+        return ServiceSearchResult(service, offerings, issues=tuple(issues))
+    issues.extend(
+        DiscoveryIssue(issue.message, issue.code, issue.status) for issue in catalog.issues
+    )
     resolved: list[ResolvedRefinement] = []
     counts = Counter(group.filter_id for group in first.refinements)
     for group in first.refinements:

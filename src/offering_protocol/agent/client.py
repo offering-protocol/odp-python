@@ -417,6 +417,17 @@ class ServiceClient:
         self, page: OfferingPage[Offering], options: TraversalOptions
     ) -> list[Offering]:
         result: list[Offering] = []
+        await self._append_offerings(page, options, result)
+        return result
+
+    async def _append_offerings(
+        self,
+        page: OfferingPage[Offering],
+        options: TraversalOptions,
+        result: list[Offering],
+        *,
+        federated: bool = False,
+    ) -> None:
         maximum_items, maximum_pages = _traversal_bounds(options)
         for page_number in range(maximum_pages):
             result.extend(page.items[: maximum_items - len(result)])
@@ -424,7 +435,8 @@ class ServiceClient:
                 break
             if page_number + 1 < maximum_pages:
                 page = await self.continue_offerings(page.next)
-        return result
+                if federated and page.refinements:
+                    raise AgentError("Offering continuation must omit refinements")
 
     async def _get_page(
         self,

@@ -415,3 +415,27 @@ async def test_post_shared_age(wire: Wire, shared: bool) -> None:
     for _ in range(2):
         await client.search_offerings(OfferingSearchRequest(query="plant"))
     assert len(wire.requests) == (2 if shared else 3)
+
+
+@pytest.mark.parametrize("mode", ["declared", "streamed", "interrupted"])
+async def test_unreadable_retryable_error(wire: Wire, mode: str) -> None:
+    headers = "Retry-After: 0\r\n"
+    if mode != "streamed":
+        headers += "Content-Length: 20000\r\n" if mode == "declared" else "Content-Length: 12\r\n"
+    wire.reply("x" * 20000 if mode == "streamed" else "x", 503, headers)
+    with pytest.raises(ServiceRequestError) as exc:
+        await ServiceClient(ORIGIN).inspect()
+    assert exc.value.status == 503 and len(wire.requests) == 1
+
+
+async def test_directory_and_services_share_retries(wire: Wire) -> None:
+    wire.reply("", 429, "Retry-After: 0\r\n")
+    wire.reply(DIRECTORY, media="application/json")
+    wire.reply("", 503, "Retry-After: 0\r\n")
+    wire.reply(SERVICE_DOCUMENT)
+    wire.reply("", 429, "Retry-After: 0\r\n")
+    wire.reply("", 503, "Retry-After: 0\r\n")
+    agent = Agent(directory=DirectoryClient(transport=wire))
+    (result,) = await agent.search_offering_results_across_services(FederatedSearchRequest())
+    assert result.issues[0].status == 503
+    assert len(wire.requests) == 6 and not wire.replies

@@ -346,6 +346,33 @@ print(resolved.request_schema)
 Resolution returns metadata only. The application decides whether to enroll, authenticate, pay, or
 invoke the resolved target.
 
+### Collection browsing and retries
+
+A federated request with only `collection_id` and an optional page limit lists that Collection's
+direct Offerings. Search requires a query or filters.
+
+Direct and federated Offering searches check filters, sorts and refinements against each
+Service's advertised definitions before submitting the request. This can require reading the
+selected Collection and linked capability documents. A text-only query skips those reads.
+A known contradiction raises `AgentError` for direct search and produces a Service issue during
+federated search. When Collection definitions or a linked source are unavailable, the Service
+decides unknown identifiers in the affected scope. Available definitions still apply.
+
+`Agent`, `DirectoryClient` and `ServiceClient` accept a keyword-only `retry_policy`. For example,
+pass `ReadRetryPolicy(max_retries=1, timeout_seconds=5)` from `offering_protocol.agent` or
+`offering_protocol.directory`. Set `max_retries=0` if your application already retries reads.
+
+Each top-level discovery read shares at most three retries and 30 seconds of waiting across
+Directory reads, concurrent Services, redirects and pages. Lower `max_wait_seconds` to cap the
+total requested delay. The retry window ends 30 seconds after the operation starts.
+`timeout_seconds` optionally limits the complete operation, including network time.
+Cancellation propagates and a caller timeout raises `TimeoutError`.
+
+Only the failed request is repeated, including read-only search POSTs. A 429 or 503 with a
+valid `Retry-After` delay or HTTP date is eligible within budget. A missing 503 delay uses
+exponential backoff with jitter. Missing 429 delays, invalid delays, oversized error bodies
+and exhausted budgets preserve the HTTP failure. Action resolution does not retry.
+
 ### Caching and HTTP transport
 
 Clients with a supplied `transport` use separate cache partitions by default. To share cached

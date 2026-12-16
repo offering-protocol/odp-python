@@ -31,6 +31,7 @@ from offering_protocol.directory.models import (
     SuggestionRequest,
     UnknownResult,
 )
+from offering_protocol.directory.retry import ReadRetryPolicy
 from offering_protocol.directory.transport import (
     HttpRequest,
     HttpResponse,
@@ -61,6 +62,7 @@ __all__ = [
     "PaymentFilter",
     "PaymentOptionFacetValue",
     "Publisher",
+    "ReadRetryPolicy",
     "ResourceSearchRequest",
     "SearchPage",
     "SearchRequest",

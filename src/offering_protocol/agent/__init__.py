@@ -45,6 +45,7 @@ from offering_protocol.agent.details import (
     OfferingIssueScope,
     ResolvedAction,
 )
+from offering_protocol.directory.retry import ReadRetryPolicy
 
 __all__ = [
     "Agent",
@@ -72,6 +73,7 @@ __all__ = [
     "OfferingDetails",
     "OfferingIssue",
     "OfferingIssueScope",
+    "ReadRetryPolicy",
     "ResolvedAction",
     "ResolvedRefinement",
     "ResolvedSortDefinition",

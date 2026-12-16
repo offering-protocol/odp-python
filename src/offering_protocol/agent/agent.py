@@ -3,17 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import date, datetime
-from decimal import Decimal
 from typing import Protocol
 
+from offering_protocol.agent.capabilities import _value_key
 from offering_protocol.agent.client import AgentError, ServiceClient, TraversalOptions
 from offering_protocol.core import (
     FilterDefinition,
-    FilterType,
     Offering,
     OfferingSearchRequest,
     RefinementGroup,
@@ -29,6 +26,7 @@ from offering_protocol.directory import (
     SearchRequest,
     TransportError,
 )
+from offering_protocol.directory.retry import ReadRetryPolicy, read_operation
 
 
 class ServiceClientFactory(Protocol):
@@ -85,9 +83,11 @@ class Agent:
         self,
         environment: Environment = Environment.PRODUCTION,
         *,
+        retry_policy: ReadRetryPolicy | None = None,
         directory: DirectoryClient | None = None,
         factory: ServiceClientFactory | None = None,
     ) -> None:
+        self._retry_policy = retry_policy or ReadRetryPolicy()
         self._owns_directory = directory is None
         self.directory = directory or DirectoryClient(environment)
         self.factory = factory or DefaultServiceClientFactory()
@@ -106,6 +106,7 @@ class Agent:
     def environment(self) -> Environment:
         return self.directory.environment
 
+    @read_operation
     async def search_offerings_across_services(
         self, request: FederatedSearchRequest
     ) -> list[DiscoveryEvent]:
@@ -121,6 +122,7 @@ class Agent:
             )
         return events
 
+    @read_operation
     async def search_offering_results_across_services(
         self, request: FederatedSearchRequest
     ) -> list[ServiceSearchResult]:
@@ -176,11 +178,15 @@ async def _search_service(
 ) -> ServiceSearchResult:
     options = TraversalOptions(max_items=maximum, max_pages=16)
     search = _has_search(request)
-    first = (
-        await client.search_offerings(request, Representation.TERSE)
-        if search
-        else await client.list_offerings(Representation.TERSE, 0)
-    )
+    catalog = None
+    if search:
+        first, catalog = await client._search_offerings(request, Representation.TERSE)
+    elif request.collection_id:
+        first = await client.list_collection_offerings(
+            request.collection_id, Representation.TERSE, request.limit
+        )
+    else:
+        first = await client.list_offerings(Representation.TERSE, 0)
     items: list[Offering] = []
     issues: list[DiscoveryIssue] = []
     try:
@@ -191,7 +197,8 @@ async def _search_service(
     if not resolve or not search or not first.refinements:
         return ServiceSearchResult(service, offerings, issues=tuple(issues))
     try:
-        catalog = await client.get_offering_search_capabilities(request.collection_id or None)
+        if catalog is None:
+            catalog = await client.get_offering_search_capabilities(request.collection_id or None)
     except (AgentError, ValueError) as error:
         issues.append(_issue(error))
         return ServiceSearchResult(service, offerings, issues=tuple(issues))
@@ -224,29 +231,6 @@ async def _search_service(
     return ServiceSearchResult(service, offerings, tuple(resolved), tuple(issues))
 
 
-def _value_key(kind: FilterType, value: object) -> object:
-    if (
-        (kind is FilterType.STRING and isinstance(value, str))
-        or (kind is FilterType.BOOLEAN and isinstance(value, bool))
-        or (kind is FilterType.INTEGER and type(value) is int)
-        or (kind is FilterType.NUMBER and type(value) in (int, float))
-    ):
-        return value
-    if isinstance(value, str):
-        if kind is FilterType.DECIMAL and re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", value):
-            return Decimal(value)
-        if kind is FilterType.DATE and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
-            return date.fromisoformat(value)
-        if kind is FilterType.DATE_TIME:
-            match = re.fullmatch(
-                r"(\d{4}-\d\d-\d\d[Tt]\d\d:\d\d:\d\d)(\.\d+)?([Zz]|[+-]\d\d:[0-5]\d)", value
-            )
-            if match:
-                instant = datetime.fromisoformat(match[1] + match[3].upper())
-                return instant, Decimal(match[2] or "0")
-    raise ValueError("Incompatible refinement value")
-
-
 def _has_search(request: OfferingSearchRequest) -> bool:
     return bool(
         request.query
@@ -254,7 +238,6 @@ def _has_search(request: OfferingSearchRequest) -> bool:
         or request.include_descendants
         or request.sort
         or request.refinements
-        or request.collection_id
     )
 
 

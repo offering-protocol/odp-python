@@ -152,7 +152,8 @@ async def test_unavailable_definition_and_collection() -> None:
     del document["search_capabilities"]
     client.responses[0] = response(json.dumps(document))
     (result,) = await agent_for(client).search_offering_results_across_services(REQUEST)
-    assert result.offerings and result.issues[0].filter_id == "size"
+    assert not result.offerings and result.issues
+    assert [r.method for r in client.requests] == ["GET"]
     request = FederatedSearchRequest(
         offerings=OfferingSearchRequest(query="plant", refinements=["size"], collection_id="plants")
     )
@@ -178,9 +179,10 @@ async def test_linked_definition_limit_preserves_items() -> None:
     document = json.loads(client.responses[0].body)
     document["search_capabilities"] = {"filters": {"linked": {"href": "/filters"}}}
     client.responses[0] = response(json.dumps(document))
-    client.responses[2] = response("x" * 524289)
+    client.responses.insert(1, response("x" * 524289))
     (result,) = await agent_for(client).search_offering_results_across_services(REQUEST)
     assert result.offerings and result.issues[0].code == "RESPONSE_LIMIT_EXCEEDED"
+    assert [r.method for r in client.requests] == ["GET", "GET", "POST"]
 
 
 @pytest.mark.parametrize("browse", [False, True])
@@ -268,3 +270,84 @@ async def test_cancel_continuation() -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     assert len(a.requests) == 3
+
+
+@pytest.mark.parametrize("grouped", [True, False])
+async def test_collection_browse(grouped: bool) -> None:
+    transport = provider("integer", more=True)
+    doc = json.loads(transport.responses[0].body)
+    doc["operations"].pop()
+    for name in ("get-collection", "list-collections", "list-collection-offerings"):
+        doc["operations"].append({"name": name, "authentication": "not-required"})
+    del doc["search_capabilities"]
+    transport.responses[0] = response(json.dumps(doc))
+    request = FederatedSearchRequest(
+        offerings=OfferingSearchRequest(collection_id="plants", limit=1)
+    )
+    agent = agent_for(transport)
+    if grouped:
+        (group,) = await agent.search_offering_results_across_services(request)
+        assert not group.issues and len(group.offerings) == 3
+    else:
+        events = await agent.search_offerings_across_services(request)
+        assert len(events) == 3 and all(e.offering for e in events)
+    _, initial, continuation = transport.requests
+    assert initial.method == "GET" and "/collections/plants/offerings?" in initial.url
+    assert "limit=1" in initial.url and "cursor=next" in continuation.url
+
+
+async def test_concurrent_retry_budget() -> None:
+    busy = response("", status=503, headers={"retry-after": "0"})
+    a, b = provider("integer", 3, more=True), provider("integer", 2)
+    a.responses.pop()
+    a.responses.extend([busy] * 4)
+    b.responses.appendleft(busy)
+    agent = agent_for(a, b)
+    left, right = await agent.search_offering_results_across_services(REQUEST)
+    assert left.offerings and left.refinements[0].group.values[0].count == 27
+    assert left.issues[0].status == 503 and right.offerings and not right.issues
+    assert len(a.requests) == 5 and len(b.requests) == 3
+    assert a.requests[2:] == [a.requests[2]] * 3
+
+
+@pytest.mark.parametrize("grouped", [True, False])
+async def test_selector_checked_per_service(grouped: bool) -> None:
+    a, b = provider("string", "large"), provider("integer", 5)
+    agent = agent_for(a, b)
+    selector = OfferingSearchRequest.model_validate(
+        {
+            "query": "fern",
+            "filters": [{"id": "size", "operator": "eq", "value": 5}],
+            "refinements": ["size"],
+        }
+    )
+    request = FederatedSearchRequest(offerings=selector)
+    if grouped:
+        failed, valid = await agent.search_offering_results_across_services(request)
+        assert failed.issues and not failed.offerings
+        assert (
+            valid.offerings
+            and not valid.issues
+            and valid.refinements[0].group.values[0].count == 27
+        )
+    else:
+        issue, item = await agent.search_offerings_across_services(request)
+        assert issue.issue and item.offering
+    assert [r.method for r in a.requests] == ["GET"]
+    assert [r.method for r in b.requests] == ["GET", "POST"]
+    assert json.loads(b.requests[1].body) == {"odp_version": "1.0", **selector.to_dict()}
+
+
+@pytest.mark.parametrize("collection", [True, False])
+async def test_text_search_keeps_existing_unrequested_group_issue(collection: bool) -> None:
+    selector = (
+        OfferingSearchRequest(query="fern", collection_id="plants")
+        if collection
+        else OfferingSearchRequest(query="fern")
+    )
+    client = provider("integer", 3)
+    (result,) = await agent_for(client).search_offering_results_across_services(
+        FederatedSearchRequest(offerings=selector)
+    )
+    assert result.offerings and result.issues and not result.refinements
+    assert [r.method for r in client.requests] == ["GET", "POST"]

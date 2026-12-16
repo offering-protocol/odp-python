@@ -29,6 +29,7 @@ from offering_protocol.directory.models import (
     SuggestionRequest,
 )
 from offering_protocol.directory.results import parse_search_response
+from offering_protocol.directory.retry import ReadRetryPolicy, read_operation, send_read
 from offering_protocol.directory.transport import (
     HttpRequest,
     HttpResponse,
@@ -64,8 +65,10 @@ class DirectoryClient:
         self,
         environment: Environment = Environment.PRODUCTION,
         *,
+        retry_policy: ReadRetryPolicy | None = None,
         transport: Transport | None = None,
     ) -> None:
+        self._retry_policy = retry_policy or ReadRetryPolicy()
         self.environment = environment
         self._owns_transport = transport is None
         self._transport = transport or HttpxTransport()
@@ -80,6 +83,7 @@ class DirectoryClient:
         if self._owns_transport:
             await self._transport.aclose()
 
+    @read_operation
     async def search(self, request: ResourceSearchRequest) -> SearchResponse:
         _validate_search_request(request)
         if request.types is not None and (
@@ -95,10 +99,12 @@ class DirectoryClient:
         )
         return _parse_mixed_response(response.body)
 
+    @read_operation
     async def continue_search(self, next_reference: str) -> SearchResponse:
         response = await self._request("GET", self._continuation_url(next_reference))
         return _parse_mixed_response(response.body)
 
+    @read_operation
     async def search_services(self, request: SearchRequest) -> SearchPage:
         _validate_search_request(request)
         response = await self._request(
@@ -118,10 +124,12 @@ class DirectoryClient:
             raise DirectoryError("Directory continuation changed canonical origin")
         return target
 
+    @read_operation
     async def continue_search_services(self, next_reference: str) -> SearchPage:
         response = await self._request("GET", self._continuation_url(next_reference))
         return _parse_search_page(response.body)
 
+    @read_operation
     async def collect_services(
         self, request: SearchRequest, options: IterationOptions | None = None
     ) -> list[DirectoryService]:
@@ -143,9 +151,11 @@ class DirectoryClient:
             response_count += 1
         return services
 
+    @read_operation
     async def suggest(self, request: SuggestionRequest) -> list[str]:
         return await self._suggestions("/v1/directory/suggestions", request, mixed=True)
 
+    @read_operation
     async def suggest_services(self, request: SuggestionRequest) -> list[str]:
         return await self._suggestions("/v1/services/suggestions", request)
 
@@ -197,8 +207,10 @@ class DirectoryClient:
             headers = {"accept": "application/json"}
             if body:
                 headers["content-type"] = "application/json"
-            response = await self._transport.send(
-                HttpRequest(method=method, url=target, headers=headers, body=body)
+            response = await send_read(
+                self._transport,
+                HttpRequest(method=method, url=target, headers=headers, body=body),
+                self._retry_policy,
             )
             if response.status not in {301, 302, 303, 307, 308}:
                 return _consume_response(response)

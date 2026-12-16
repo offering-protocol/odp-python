@@ -14,6 +14,7 @@ from offering_protocol.directory import (
     DirectoryRequestError,
     Environment,
     IterationOptions,
+    ReadRetryPolicy,
     SearchRequest,
     ServiceFilters,
     SuggestionRequest,
@@ -203,11 +204,12 @@ async def test_rejects_invalid_responses_and_continuations() -> None:
 async def test_request_error_exposes_status_and_headers() -> None:
     with pytest.raises(DirectoryRequestError) as caught:
         await DirectoryClient(
+            retry_policy=ReadRetryPolicy(max_retries=0),
             transport=QueueTransport(
                 response(
                     "blocked", content_type="text/plain", headers={"retry-after": "1"}, status=429
                 )
-            )
+            ),
         ).search_services(SearchRequest())
     assert caught.value.status == 429
     assert caught.value.headers["retry-after"] == "1"

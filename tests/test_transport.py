@@ -20,6 +20,7 @@ from offering_protocol.directory import (
     DirectoryClient,
     HttpRequest,
     HttpxTransport,
+    ReadRetryPolicy,
     SearchRequest,
     TransportError,
 )
@@ -144,7 +145,11 @@ async def test_error_status_survives_oversized_error_bodies(size: int) -> None:
                 lambda _: httpx.Response(429, stream=body, headers={"retry-after": "5"})
             )
         ) as client,
-        ServiceClient("https://service.example", transport=HttpxTransport(client)) as agent,
+        ServiceClient(
+            "https://service.example",
+            transport=HttpxTransport(client),
+            retry_policy=ReadRetryPolicy(max_retries=0),
+        ) as agent,
     ):
         with pytest.raises(ServiceRequestError) as caught:
             await agent.inspect()

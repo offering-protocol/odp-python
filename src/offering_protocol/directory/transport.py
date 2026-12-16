@@ -30,6 +30,10 @@ class HttpResponse:
     body: bytes
 
 
+class _IncompleteResponse(HttpResponse):
+    """A known HTTP failure whose diagnostic body could not be read safely."""
+
+
 class TransportError(RuntimeError):
     """Raised when the HTTP transport cannot complete a request."""
 
@@ -101,7 +105,9 @@ class HttpxTransport:
                         if success:
                             raise
                         # Once the status is known, discard incomplete error documents.
-                        body.clear()
+                        return _IncompleteResponse(
+                            response.status_code, dict(response.headers.items()), b""
+                        )
                 return HttpResponse(
                     status=response.status_code,
                     headers={name.lower(): value for name, value in response.headers.items()},

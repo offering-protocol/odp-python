@@ -61,6 +61,7 @@ from offering_protocol.core import (
     parse_problem_response as parse_problem_response_strict,
 )
 from offering_protocol.core.validation import _agent_body, _nesting_depth
+from offering_protocol.directory.retry import ReadRetryPolicy, read_operation, read_scope, send_read
 from offering_protocol.directory.transport import (
     HttpRequest,
     HttpResponse,
@@ -196,6 +197,7 @@ class ServiceClient:
         self,
         service_url: str,
         *,
+        retry_policy: ReadRetryPolicy | None = None,
         accept_language: str | None = None,
         allow_local_network: bool = False,
         async_cache: AsyncCache | None = None,
@@ -205,6 +207,7 @@ class ServiceClient:
         supporting_transport: Transport | None = None,
         transport: Transport | None = None,
     ) -> None:
+        self._retry_policy = retry_policy or ReadRetryPolicy()
         self.service_origin = derive_service_origin(service_url)
         self._accept_language = accept_language
         self._allow_local_network = allow_local_network
@@ -245,6 +248,7 @@ class ServiceClient:
             if self._owns_supporting_transport:
                 await self._supporting_transport.aclose()
 
+    @read_operation
     async def inspect(self) -> Inspection:
         requested_url = f"{self.service_origin}/.well-known/odp"
         response = await self._request_cached(
@@ -265,6 +269,7 @@ class ServiceClient:
             service_origin=self.service_origin,
         )
 
+    @read_operation
     async def get_offering_details(self, identifier: str) -> OfferingDetails:
         from offering_protocol.agent.details import get_offering_details
 
@@ -273,13 +278,18 @@ class ServiceClient:
     async def resolve_action(self, offering_id: str, action_id: str) -> ResolvedAction:
         from offering_protocol.agent.details import resolve_action
 
-        return await resolve_action(self, offering_id, action_id)
+        async with read_scope(
+            ReadRetryPolicy(max_retries=0, timeout_seconds=self._retry_policy.timeout_seconds)
+        ):
+            return await resolve_action(self, offering_id, action_id)
 
+    @read_operation
     async def get_collection_search_capabilities(self, identifier: str) -> SearchCapabilityCatalog:
         from offering_protocol.agent.capabilities import get_collection_search_capabilities
 
         return await get_collection_search_capabilities(self, identifier)
 
+    @read_operation
     async def get_offering_search_capabilities(
         self, collection_id: str | None = None
     ) -> SearchCapabilityCatalog:
@@ -287,32 +297,37 @@ class ServiceClient:
 
         return await get_offering_search_capabilities(self, collection_id)
 
+    @read_operation
     async def list_collections(
         self, representation: Representation = Representation.TERSE, limit: int = 0
     ) -> Page[Collection]:
         body = await self._get_page(Operation.LIST_COLLECTIONS, None, representation, limit)
         return parse_collection_page(body)
 
+    @read_operation
     async def get_collection(self, identifier: str) -> Collection:
         body = await self._get_page(Operation.GET_COLLECTION, identifier, Representation.FULL, 0)
         return parse_collection(body)
 
+    @read_operation
     async def search_collections(
         self,
         request: CollectionSearchRequest,
         representation: Representation = Representation.TERSE,
     ) -> Page[Collection]:
-        body = await self._post_search(
+        body, _ = await self._post_search(
             Operation.SEARCH_COLLECTIONS, request.to_dict(), representation
         )
         return parse_collection_page(body)
 
+    @read_operation
     async def list_offerings(
         self, representation: Representation = Representation.TERSE, limit: int = 0
     ) -> OfferingPage[Offering]:
         body = await self._get_page(Operation.LIST_OFFERINGS, None, representation, limit)
         return parse_offering_page(body)
 
+    @read_operation
     async def list_collection_offerings(
         self,
         collection_id: str,
@@ -324,20 +339,29 @@ class ServiceClient:
         )
         return parse_offering_page(body)
 
+    @read_operation
     async def get_offering(self, identifier: str) -> Offering:
         body = await self._get_page(Operation.GET_OFFERING, identifier, Representation.FULL, 0)
         return parse_offering(body)
 
+    @read_operation
     async def search_offerings(
         self,
         request: OfferingSearchRequest,
         representation: Representation = Representation.TERSE,
     ) -> OfferingPage[Offering]:
-        body = await self._post_search(
+        page, _ = await self._search_offerings(request, representation)
+        return page
+
+    async def _search_offerings(
+        self, request: OfferingSearchRequest, representation: Representation
+    ) -> tuple[OfferingPage[Offering], SearchCapabilityCatalog | None]:
+        body, catalog = await self._post_search(
             Operation.SEARCH_OFFERINGS, request.to_dict(), representation
         )
-        return parse_offering_page(body)
+        return parse_offering_page(body), catalog
 
+    @read_operation
     async def continue_collections(self, next_reference: str) -> Page[Collection]:
         target = resolve_continuation(next_reference, self.service_origin)
         resource = CacheResource.COLLECTION_CONTINUATION
@@ -356,6 +380,7 @@ class ServiceClient:
         self._remember_continuation(response.body, resource, fallback)
         return parse_collection_page(response.body)
 
+    @read_operation
     async def continue_offerings(self, next_reference: str) -> OfferingPage[Offering]:
         target = resolve_continuation(next_reference, self.service_origin)
         resource = CacheResource.OFFERING_CONTINUATION
@@ -374,6 +399,7 @@ class ServiceClient:
         self._remember_continuation(response.body, resource, fallback)
         return parse_offering_page(response.body)
 
+    @read_operation
     async def list_all_collections(
         self,
         representation: Representation = Representation.TERSE,
@@ -391,6 +417,7 @@ class ServiceClient:
                 page = await self.continue_collections(page.next)
         return result
 
+    @read_operation
     async def list_all_offerings(
         self,
         representation: Representation = Representation.TERSE,
@@ -402,6 +429,7 @@ class ServiceClient:
         page = await self.list_offerings(representation, limit)
         return await self._collect_offerings(page, resolved_options)
 
+    @read_operation
     async def search_all_offerings(
         self,
         request: OfferingSearchRequest,
@@ -488,15 +516,22 @@ class ServiceClient:
 
     async def _post_search(
         self, operation: Operation, value: Mapping[str, object], representation: Representation
-    ) -> bytes:
+    ) -> tuple[bytes, SearchCapabilityCatalog | None]:
         body = json.dumps({"odp_version": VERSION, **value}, separators=(",", ":")).encode()
         parser = (
             parse_collection_search_request
             if operation is Operation.SEARCH_COLLECTIONS
             else parse_offering_search_request
         )
-        parser(body)
+        parsed = parser(body)
         inspection = await self._require_operation(operation)
+        catalog = None
+        if isinstance(parsed, OfferingSearchRequest) and (
+            parsed.filters or parsed.refinements or parsed.sort
+        ):
+            from offering_protocol.agent.capabilities import _validate_search
+
+            catalog = await _validate_search(self, inspection, parsed)
         target = build_operation_url(
             inspection.document.http.endpoint_base, operation, self.service_origin, None
         )
@@ -521,7 +556,7 @@ class ServiceClient:
             else CacheResource.OFFERING_CONTINUATION
         )
         self._remember_continuation(response.body, continuation, fallback)
-        return response.body
+        return response.body, catalog
 
     def _remember_continuation(
         self, body: bytes, resource: CacheResource, fallback: timedelta
@@ -642,8 +677,12 @@ class ServiceClient:
             if body:
                 headers["content-type"] = MEDIA_TYPE
             try:
-                response = await self._transport.send(
-                    HttpRequest(method, target, headers, body, maximum_response_bytes=maximum_bytes)
+                response = await send_read(
+                    self._transport,
+                    HttpRequest(
+                        method, target, headers, body, maximum_response_bytes=maximum_bytes
+                    ),
+                    self._retry_policy,
                 )
             except TransportError as error:
                 raise AgentError(f"ODP Service request failed: {error}", code=error.code) from error
@@ -717,13 +756,15 @@ class ServiceClient:
                 raise AgentError("ODP supporting document contains a redirect loop")
             visited.add(current)
             try:
-                response = await self._supporting_transport.send(
+                response = await send_read(
+                    self._supporting_transport,
                     HttpRequest(
                         "GET",
                         current,
                         {"accept": accept, **route.validators()},
                         maximum_response_bytes=maximum_bytes,
-                    )
+                    ),
+                    self._retry_policy,
                 )
             except TransportError as error:
                 raise AgentError(

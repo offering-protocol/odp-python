@@ -7,7 +7,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from offering_protocol.agent.capabilities import _value_key
+from offering_protocol.agent.capabilities import SearchCapabilityCatalog, _value_key
 from offering_protocol.agent.client import AgentError, ServiceClient, TraversalOptions
 from offering_protocol.core import (
     FilterDefinition,
@@ -196,18 +196,20 @@ async def _search_service(
     offerings = tuple(items)
     if not resolve or not search or not first.refinements:
         return ServiceSearchResult(service, offerings, issues=tuple(issues))
-    try:
-        if catalog is None:
-            catalog = await client.get_offering_search_capabilities(request.collection_id or None)
-    except (AgentError, ValueError) as error:
-        issues.append(_issue(error))
-        return ServiceSearchResult(service, offerings, issues=tuple(issues))
-    issues.extend(
-        DiscoveryIssue(issue.message, issue.code, issue.status) for issue in catalog.issues
-    )
+    resolved, rejected = _resolve_refinements(request, first.refinements, catalog)
+    return ServiceSearchResult(service, offerings, resolved, (*issues, *rejected))
+
+
+def _resolve_refinements(
+    request: OfferingSearchRequest,
+    groups: list[RefinementGroup],
+    catalog: SearchCapabilityCatalog | None,
+) -> tuple[tuple[ResolvedRefinement, ...], tuple[DiscoveryIssue, ...]]:
+    catalog = catalog or SearchCapabilityCatalog()
+    issues = [DiscoveryIssue(issue.message, issue.code, issue.status) for issue in catalog.issues]
     resolved: list[ResolvedRefinement] = []
-    counts = Counter(group.filter_id for group in first.refinements)
-    for group in first.refinements:
+    counts = Counter(group.filter_id for group in groups)
+    for group in groups:
         key = group.filter_id
         definition = catalog.filters.get(key)
         if (
@@ -228,7 +230,7 @@ async def _search_service(
             issues.append(DiscoveryIssue("Invalid or duplicate refinement value", filter_id=key))
             continue
         resolved.append(ResolvedRefinement(definition, group))
-    return ServiceSearchResult(service, offerings, tuple(resolved), tuple(issues))
+    return tuple(resolved), tuple(issues)
 
 
 def _has_search(request: OfferingSearchRequest) -> bool:

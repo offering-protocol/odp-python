@@ -358,6 +358,10 @@ A known contradiction raises `AgentError` for direct search and produces a Servi
 federated search. When Collection definitions or a linked source are unavailable, the Service
 decides unknown identifiers in the affected scope. Available definitions still apply.
 
+Direct and grouped search retain Offerings and omit refinement groups that cannot be validated
+against the same catalog. Grouped results pair accepted groups with definitions and report
+rejections by filter ID alongside any continuation failure. A missing requested group is allowed.
+
 `Agent`, `DirectoryClient` and `ServiceClient` accept a keyword-only `retry_policy`. For example,
 pass `ReadRetryPolicy(max_retries=1, timeout_seconds=5)` from `offering_protocol.agent` or
 `offering_protocol.directory`. Set `max_retries=0` if your application already retries reads.

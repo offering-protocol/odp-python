@@ -351,3 +351,62 @@ async def test_text_search_keeps_existing_unrequested_group_issue(collection: bo
     )
     assert result.offerings and result.issues and not result.refinements
     assert [r.method for r in client.requests] == ["GET", "POST"]
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+async def test_mixed_refinements_share_catalog(grouped: bool) -> None:
+    transport = provider("boolean", "true", more=True)
+    doc = json.loads(transport.responses[0].body)
+    definitions = doc["search_capabilities"]["filters"]["inline"]
+    definitions.extend(
+        [{**definitions[0], "id": name, "type": "string"} for name in ("text", "missing")]
+    )
+    transport.responses[0] = response(json.dumps(doc))
+    body = json.loads(transport.responses[1].body)
+    body["refinements"].append({**body["refinements"][0], "filter_id": "text"})
+    transport.responses[1] = response(json.dumps(body))
+    transport.responses[2] = response("", status=410)
+    request = OfferingSearchRequest(query="plants", refinements=["size", "text", "missing"])
+    if grouped:
+        (result,) = await agent_for(transport).search_offering_results_across_services(
+            FederatedSearchRequest(offerings=request)
+        )
+        assert [x.id for x in result.offerings] == ["rubber-plant"]
+        assert [(i.filter_id, i.status) for i in result.issues] == [(None, 410), ("size", None)]
+        (resolved,) = result.refinements
+        assert resolved.definition.id == "text"
+        group = resolved.group
+    else:
+        async with ServiceClient("https://shop0.example", transport=transport) as client:
+            page = await client.search_offerings(request)
+        assert [x.id for x in page.items] == ["rubber-plant"] and page.next
+        (group,) = page.refinements
+    assert group.filter_id == "text"
+    (bucket,) = group.values
+    assert (bucket.value, bucket.count, bucket.count_relation) == ("true", 27, "lower_bound")
+    assert [r.method for r in transport.requests] == ["GET", "POST"] + (["GET"] if grouped else [])
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_unresolved_or_unrequested_group_never_fetches_again(scoped: bool) -> None:
+    for grouped in (False, True):
+        transport = provider("boolean", True)
+        doc = json.loads(transport.responses[0].body)
+        del doc["search_capabilities"]
+        transport.responses[0] = response(json.dumps(doc))
+        request = (
+            OfferingSearchRequest(query="plant", collection_id="plants", refinements=["size"])
+            if scoped
+            else OfferingSearchRequest(query="plant")
+        )
+        if grouped:
+            (result,) = await agent_for(transport).search_offering_results_across_services(
+                FederatedSearchRequest(offerings=request)
+            )
+            assert result.offerings and not result.refinements
+            assert result.issues[-1].filter_id == "size" and result.issues[-1].code is None
+        else:
+            async with ServiceClient("https://shop0.example", transport=transport) as client:
+                page = await client.search_offerings(request)
+            assert page.items and not page.refinements
+        assert [r.method for r in transport.requests] == ["GET", "POST"]
